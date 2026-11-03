@@ -26,6 +26,32 @@ import { apiClient } from "../src/api/client";
 describe("App shell", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    localStorage.clear();
+    delete document.documentElement.dataset.theme;
+  });
+
+  it("switches themes on the login screen, restores the choice, and switches back", async () => {
+    vi.mocked(apiClient.getAuthSession).mockResolvedValue({ authenticated: false, auth_enabled: true });
+    const { unmount } = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "切换到日间主题" }));
+    expect(document.documentElement).toHaveAttribute("data-theme", "light");
+    expect(localStorage.getItem("wavemonitor-theme")).toBe("light");
+
+    unmount();
+    delete document.documentElement.dataset.theme;
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "切换到夜间主题" }));
+    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+    expect(localStorage.getItem("wavemonitor-theme")).toBe("dark");
+  });
+
+  it("keeps theme switching usable when storage is blocked", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("Blocked"); });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Blocked"); });
+    vi.mocked(apiClient.getAuthSession).mockResolvedValue({ authenticated: false, auth_enabled: true });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "切换到日间主题" }));
+    expect(document.documentElement).toHaveAttribute("data-theme", "light");
   });
 
   it("shows a recoverable API error when runtime loading fails", async () => {
@@ -133,5 +159,7 @@ describe("App shell", () => {
     });
     expect(screen.getByRole("link", { name: "仪表盘" })).toBeInTheDocument();
     expect(screen.getByText("标的管理")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "切换到日间主题" }));
+    expect(document.documentElement).toHaveAttribute("data-theme", "light");
   });
 });

@@ -7,6 +7,7 @@ import { InstrumentCreate } from "./pages/instruments/InstrumentCreate";
 import { InstrumentEdit } from "./pages/instruments/InstrumentEdit";
 import { Dashboard } from "./pages/dashboard/Dashboard";
 import { OpsPanel } from "./pages/ops/OpsPanel";
+import { ThemeToggle } from "./ThemeToggle";
 import "./styles.css";
 
 type AuthState = "checking" | "authenticated" | "password-required";
@@ -105,6 +106,7 @@ function LoginGate({ onAuthenticated }: { onAuthenticated: () => void }) {
   return (
     <main className="auth-layout">
       <form className="panel auth-panel" onSubmit={handleSubmit}>
+        <ThemeToggle />
         <p className="eyebrow">WaveMonitor</p>
         <h1>访问验证</h1>
         <p className="summary">请输入共享访问密码，验证后即可进入监控后台。</p>
@@ -202,6 +204,7 @@ function AppShell({ authEnabled, onLogout, logoutPending }: AppShellProps) {
             <h1 className="page-title">{page.title}</h1>
             {location !== "/" && <p className="page-description">{page.description}</p>}
           </div>
+          <ThemeToggle />
         </header>
         <main className="main-content">
           <Switch>

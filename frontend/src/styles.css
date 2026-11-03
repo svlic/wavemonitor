@@ -10,6 +10,13 @@
   --color-accent-muted: rgba(61, 214, 140, 0.12);
   --color-danger: #f07178;
   --color-border: #252b36;
+  --color-control: rgba(255, 255, 255, 0.06);
+  --color-control-hover: rgba(255, 255, 255, 0.1);
+  --color-subtle: rgba(255, 255, 255, 0.04);
+  --color-inset: rgba(0, 0, 0, 0.12);
+  --color-table-head: rgba(0, 0, 0, 0.15);
+  --color-on-accent: #0a0f0c;
+  --color-skeleton-highlight: rgba(255, 255, 255, 0.08);
   --radius-panel: 12px;
   --radius-control: 8px;
   --shadow-panel:
@@ -24,6 +31,28 @@
     -apple-system,
     "Segoe UI",
     sans-serif;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --color-bg: #f4f7f6;
+  --color-bg-elevated: #edf2f0;
+  --color-panel: #ffffff;
+  --color-text: #1c2b25;
+  --color-muted: #596b62;
+  --color-accent: #16734c;
+  --color-accent-hover: #105c3c;
+  --color-accent-muted: rgba(22, 115, 76, 0.09);
+  --color-danger: #b52f3d;
+  --color-border: #d4dfd9;
+  --color-control: #f2f6f4;
+  --color-control-hover: #e5eee9;
+  --color-subtle: rgba(22, 115, 76, 0.05);
+  --color-inset: #f6f9f7;
+  --color-table-head: #edf3ef;
+  --color-on-accent: #ffffff;
+  --color-skeleton-highlight: rgba(22, 115, 76, 0.12);
+  --shadow-panel: 0 1px 2px rgba(22, 45, 32, 0.03), 0 8px 24px rgba(22, 45, 32, 0.05);
 }
 
 *,
@@ -106,6 +135,10 @@ body {
 }
 
 .page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
   padding: 1.5rem 2.5rem 0;
   max-width: 1280px;
   width: 100%;
@@ -113,6 +146,12 @@ body {
 
 .page-header__copy {
   min-width: 0;
+}
+
+.theme-toggle {
+  flex-shrink: 0;
+  gap: 0.4rem;
+  white-space: nowrap;
 }
 
 .page-header--dashboard {
@@ -211,7 +250,7 @@ body {
 
 .nav-link:hover {
   color: var(--color-text);
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--color-subtle);
 }
 
 .nav-link--active {
@@ -296,7 +335,7 @@ h2 {
   align-items: center;
   justify-content: center;
   padding: 0.5rem 1rem;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--color-control);
   color: var(--color-text);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
@@ -312,7 +351,7 @@ h2 {
 }
 
 .button:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--color-control-hover);
   border-color: var(--color-muted);
 }
 
@@ -333,7 +372,7 @@ h2 {
 .button.primary {
   background: var(--color-accent);
   border-color: transparent;
-  color: #0a0f0c;
+  color: var(--color-on-accent);
 }
 
 .button.primary:hover:not(:disabled) {
@@ -384,7 +423,7 @@ h2 {
   font-size: 0.6875rem;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  background: rgba(0, 0, 0, 0.15);
+  background: var(--color-table-head);
   white-space: nowrap;
 }
 
@@ -564,6 +603,12 @@ select:focus {
   width: 100%;
 }
 
+.auth-panel .theme-toggle {
+  align-self: flex-end;
+  width: auto;
+  margin-bottom: 1.25rem;
+}
+
 .symbol-combobox {
   position: relative;
 }
@@ -670,7 +715,7 @@ select:focus {
   margin: 0.5rem 0 0;
   border: 1px dashed var(--color-border);
   border-radius: var(--radius-control);
-  background: rgba(0, 0, 0, 0.12);
+  background: var(--color-inset);
 }
 
 .empty-state--action {
@@ -768,7 +813,7 @@ select:focus {
   padding: 0.85rem 1rem;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
-  background: rgba(0, 0, 0, 0.12);
+  background: var(--color-inset);
 }
 
 .stat-card__label {
@@ -837,7 +882,7 @@ select:focus {
 
 .status-pill--idle {
   color: var(--color-muted);
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--color-subtle);
 }
 
 .dashboard-panel--wide {
@@ -928,7 +973,7 @@ select:focus {
   color: var(--color-muted);
   text-align: left;
   border-bottom: 1px solid var(--color-border);
-  background: rgba(0, 0, 0, 0.15);
+  background: var(--color-table-head);
   white-space: nowrap;
 }
 
@@ -939,7 +984,7 @@ select:focus {
 .price-table-row td {
   padding: 0.55rem 0.75rem;
   vertical-align: middle;
-  border-bottom: 1px solid rgba(37, 43, 54, 0.55);
+  border-bottom: 1px solid var(--color-border);
 }
 
 .price-monitor-table tbody tr:last-child td {
@@ -1062,9 +1107,9 @@ select:focus {
   border-radius: 6px;
   background: linear-gradient(
     90deg,
-    rgba(255, 255, 255, 0.04) 0%,
-    rgba(255, 255, 255, 0.08) 50%,
-    rgba(255, 255, 255, 0.04) 100%
+    var(--color-subtle) 0%,
+    var(--color-skeleton-highlight) 50%,
+    var(--color-subtle) 100%
   );
   background-size: 200% 100%;
   animation: skeleton-pulse 1.2s ease-in-out infinite;
