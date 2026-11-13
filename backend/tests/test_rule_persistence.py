@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
 from sqlalchemy import create_engine
 from sqlmodel import Session, SQLModel, select
 
@@ -213,28 +214,34 @@ def test_evaluate_and_persist_uses_last_rule_state_for_dedupe(tmp_path: Path):
         assert len(stored_events) == 1
 
 
-def test_persisted_near_support_alerts_rearm_after_condition_resets(tmp_path: Path):
-    # Given: near-support becomes active, stays active, resets, then triggers again.
+@pytest.mark.parametrize("active_price", ["100", "100.00000000001"])
+def test_persisted_near_support_alerts_stay_suppressed_after_condition_resets(
+    tmp_path: Path, active_price: str
+):
+    # Given: near-support becomes active, stays active, resets, then returns.
     engine = create_engine(
         f"sqlite:///{tmp_path / 'edge.sqlite3'}", connect_args={"check_same_thread": False}
     )
     SQLModel.metadata.create_all(engine)
     with Session(engine) as session:
         instrument, source = persisted_instrument_and_source(session)
+        instrument.near_support_threshold = Decimal("0.03")
+        session.add(instrument)
+        session.commit()
 
         # When: first trigger, repeat while active, move away, then near support again.
         first = evaluate_and_persist_rules(
             session=session,
             instrument=instrument,
             source_mapping=source,
-            price=Decimal("100"),
+            price=Decimal(active_price),
             observed_at=OBSERVED_AT,
         )
         repeated = evaluate_and_persist_rules(
             session=session,
             instrument=instrument,
             source_mapping=source,
-            price=Decimal("100"),
+            price=Decimal(active_price),
             observed_at=OBSERVED_AT + timedelta(hours=1),
         )
         evaluate_and_persist_rules(
@@ -248,7 +255,7 @@ def test_persisted_near_support_alerts_rearm_after_condition_resets(tmp_path: Pa
             session=session,
             instrument=instrument,
             source_mapping=source,
-            price=Decimal("100"),
+            price=Decimal(active_price),
             observed_at=OBSERVED_AT + timedelta(hours=3),
         )
         stored_events = session.exec(
@@ -256,11 +263,11 @@ def test_persisted_near_support_alerts_rearm_after_condition_resets(tmp_path: Pa
         ).all()
         stored_state = session.exec(select(LastRuleState)).one()
 
-        # Then: LastRuleState suppresses while active and re-arms after reset.
+        # Then: durable history suppresses the same condition even after reset.
         assert [alert.kind for alert in first.alerts] == [AlertKind.NEAR_SUPPORT]
         assert repeated.alerts == ()
-        assert [alert.kind for alert in retriggered.alerts] == [AlertKind.NEAR_SUPPORT]
-        assert len(stored_events) == 2
+        assert retriggered.alerts == ()
+        assert len(stored_events) == 1
         assert stored_state.near_support_active is True
         assert stored_state.near_support_last_alert_at == (
             OBSERVED_AT + timedelta(hours=3)
@@ -565,7 +572,7 @@ def test_multiple_resistance_levels_emit_each_upward_crossing(tmp_path: Path):
         session.commit()
         session.refresh(source)
 
-        for minute, price in enumerate(("100", "120", "140")):
+        for minute, price in enumerate(("100", "120", "100", "120", "140", "120", "140")):
             evaluate_and_persist_rules(
                 session=session,
                 instrument=instrument,
@@ -628,3 +635,104 @@ def test_fixed_drawdown_derived_support_emits_breach(tmp_path: Path):
         assert instrument.supports == [Decimal("90")]
         assert [alert.kind for alert in evaluation.alerts] == [AlertKind.SUPPORT_BREACH]
         assert session.exec(select(AlertEvent)).one().support == Decimal("90")
+
+
+@pytest.mark.parametrize("kind", list(AlertKind))
+def test_durable_claim_survives_restart_and_allows_new_rule_cycle(tmp_path: Path, kind: AlertKind):
+    database_url = f"sqlite:///{tmp_path / 'durable-claim.sqlite3'}"
+    engine = create_engine(database_url)
+    SQLModel.metadata.create_all(engine)
+    evaluation = RuleEvaluation(
+        alerts=(
+            AlertDecision(
+                kind=kind,
+                price=Decimal("100"),
+                support=Decimal("98"),
+                resistance=Decimal("130"),
+                threshold=Decimal("0.02"),
+                metric=Decimal("0.02"),
+                triggered_at=OBSERVED_AT,
+                message="durable claim regression",
+            ),
+        ),
+        next_state=RuleState(last_price=Decimal("100")),
+        invalid_state=None,
+    )
+    with Session(engine) as session:
+        instrument, source = persisted_instrument_and_source(session)
+        instrument_id, source_id = instrument.id, source.id
+        assert (
+            len(
+                persist_rule_evaluation(
+                    session=session,
+                    instrument_id=instrument_id,
+                    source_mapping_id=source_id,
+                    evaluation=evaluation,
+                    observed_at=OBSERVED_AT,
+                )
+            )
+            == 1
+        )
+    engine.dispose()
+
+    # Reopen with no usable stamps, as after legacy re-arm or a stale concurrent evaluation.
+    engine = create_engine(database_url)
+    with Session(engine) as session:
+        assert (
+            persist_rule_evaluation(
+                session=session,
+                instrument_id=instrument_id,
+                source_mapping_id=source_id,
+                evaluation=evaluation,
+                observed_at=OBSERVED_AT + timedelta(minutes=1),
+            )
+            == []
+        )
+        instrument = session.get(Instrument, instrument_id)
+        instrument.rule_cycle_started_at = OBSERVED_AT + timedelta(minutes=2)
+        session.add(instrument)
+        session.commit()
+        assert (
+            len(
+                persist_rule_evaluation(
+                    session=session,
+                    instrument_id=instrument_id,
+                    source_mapping_id=source_id,
+                    evaluation=evaluation,
+                    observed_at=OBSERVED_AT + timedelta(minutes=2),
+                )
+            )
+            == 1
+        )
+        assert len(session.exec(select(AlertEvent)).all()) == 2
+
+
+def test_near_support_dedupe_keeps_distinct_bands_and_levels(tmp_path: Path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'support-bands.sqlite3'}")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        instrument, source = persisted_instrument_and_source(session)
+        instrument.supports = [Decimal("90"), Decimal("98")]
+        instrument.near_support_threshold = Decimal("0.06")
+        instrument.risk_reward_threshold = Decimal("100")
+        session.add(instrument)
+        session.commit()
+        for minute, price in enumerate(
+            ("104", "110", "104", "102", "110", "102", "99", "91", "91")
+        ):
+            evaluate_and_persist_rules(
+                session=session,
+                instrument=instrument,
+                source_mapping=source,
+                price=Decimal(price),
+                observed_at=OBSERVED_AT + timedelta(minutes=minute),
+            )
+        events = session.exec(
+            select(AlertEvent).where(AlertEvent.alert_kind == AlertKind.NEAR_SUPPORT)
+        ).all()
+        assert [(event.support, event.price) for event in events] == [
+            (Decimal("98"), Decimal("104")),
+            (Decimal("98"), Decimal("102")),
+            (Decimal("98"), Decimal("99")),
+            (Decimal("90"), Decimal("91")),
+        ]

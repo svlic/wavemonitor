@@ -8,13 +8,14 @@ from sqlalchemy import update
 from sqlmodel import Session, select
 
 from wavemonitor_backend.models import (
+    DECIMAL_PLACES,
     AlertEvent,
     AlertKind,
     Instrument,
     LastRuleState,
     SourceMapping,
 )
-from wavemonitor_backend.rules import RuleEvaluation, RuleState
+from wavemonitor_backend.rules import RuleEvaluation, RuleState, percentage_point_bucket
 from wavemonitor_backend.support_resistance import nearest_pair, unbreached_supports
 
 
@@ -88,9 +89,8 @@ def evaluate_and_persist_rules(
     )
     if crossed_supports:
         support = min(crossed_supports)
-    elif (
-        previous_state.support_breach_last_alert_at is None
-        and any(price < level for level in eligible_supports)
+    elif previous_state.support_breach_last_alert_at is None and any(
+        price < level for level in eligible_supports
     ):
         # Recover legacy state that moved below a level without recording the crossing.
         support = min(level for level in eligible_supports if price < level)
@@ -114,9 +114,7 @@ def evaluate_and_persist_rules(
             )
         ).first()
         if prior_breakout_id is None:
-            crossed_resistances = tuple(
-                level for level in instrument.resistances if price > level
-            )
+            crossed_resistances = tuple(level for level in instrument.resistances if price > level)
     resistance = max(crossed_resistances, default=resistance)
     evaluation = evaluate_rules(
         price=price,
@@ -167,8 +165,39 @@ def persist_rule_evaluation(
             session.rollback()
             return []
         session.refresh(instrument)
+    # Claim against durable history, not transient edge state, including pre-upgrade events.
+    prior_events = (
+        session.exec(
+            select(AlertEvent).where(
+                AlertEvent.instrument_id == instrument_id,
+                AlertEvent.source_mapping_id == source_mapping_id,
+                AlertEvent.rule_cycle_started_at == instrument.rule_cycle_started_at,
+            )
+        ).all()
+        if evaluation.alerts
+        else []
+    )
     events: list[AlertEvent] = []
     for alert in evaluation.alerts:
+        same_kind = [event for event in prior_events if event.alert_kind == alert.kind]
+        if alert.kind == AlertKind.NEAR_SUPPORT:
+            # Compare at stored precision so price rounding cannot re-open the same band.
+            stored_price = alert.price.quantize(Decimal(1).scaleb(-DECIMAL_PLACES))
+            bucket = percentage_point_bucket((stored_price - alert.support) / stored_price)
+            duplicate = any(
+                event.support == alert.support
+                and percentage_point_bucket((event.price - event.support) / event.price) == bucket
+                for event in same_kind
+            )
+        elif alert.kind == AlertKind.RESISTANCE_BREAKOUT:
+            duplicate = any(event.resistance == alert.resistance for event in same_kind)
+        elif alert.kind == AlertKind.SUPPORT_BREACH:
+            duplicate = any(event.support == alert.support for event in same_kind)
+        else:
+            # Risk/reward remains one-shot across all level pairs in the cycle.
+            duplicate = bool(same_kind)
+        if duplicate:
+            continue
         event = AlertEvent(
             instrument_id=instrument_id,
             source_mapping_id=source_mapping_id,

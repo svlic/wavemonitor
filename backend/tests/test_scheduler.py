@@ -294,58 +294,72 @@ def test_poll_tick_keeps_prices_in_memory_and_persists_alerts_deliveries_and_sta
     assert [state.risk_reward_active for state in states] == [True, True, True]
 
 
-def test_poll_tick_rearms_source_rule_after_condition_resets(session: Session):
-    # Given: a first tick already emitted near-support alerts for all three sources.
-    seed_instrument(session)
+@pytest.mark.parametrize(
+    ("kind", "active_price", "outside_price"),
+    [
+        (AlertKind.NEAR_SUPPORT, "100", "120"),
+        (AlertKind.RESISTANCE_BREAKOUT, "140", "120"),
+        (AlertKind.SUPPORT_BREACH, "97", "100"),
+        (AlertKind.RISK_REWARD, "99", "105"),
+    ],
+)
+def test_poll_tick_does_not_resend_after_condition_resets(
+    session: Session, kind: AlertKind, active_price: str, outside_price: str
+):
+    # Given: each source first triggers the same kind of alert independently.
+    instrument, _ = seed_instrument(session)
+    if kind != AlertKind.NEAR_SUPPORT:
+        instrument.near_support_threshold = Decimal("0")
+        session.add(instrument)
+        session.commit()
     clock = FakeClock(BASE_TIME)
     notifier = FakeNotifier()
     binance_adapter = FakePriceAdapter(
-        price(Provider.BINANCE, MarketType.USD_M_FUTURES, "BTCUSDT", "100", BASE_TIME)
+        price(Provider.BINANCE, MarketType.USD_M_FUTURES, "BTCUSDT", active_price, BASE_TIME)
     )
     registry = AdapterRegistry(
         adapters={
             (Provider.YFINANCE, MarketType.EQUITY): FakePriceAdapter(
-                price(Provider.YFINANCE, MarketType.EQUITY, "BTC", "100", BASE_TIME)
+                price(Provider.YFINANCE, MarketType.EQUITY, "BTC", active_price, BASE_TIME)
             ),
             (Provider.BINANCE, MarketType.USD_M_FUTURES): binance_adapter,
             (Provider.HYPERLIQUID, MarketType.PERPETUAL): FakePriceAdapter(
-                price(Provider.HYPERLIQUID, MarketType.PERPETUAL, "BTC", "100", BASE_TIME)
+                price(Provider.HYPERLIQUID, MarketType.PERPETUAL, "BTC", active_price, BASE_TIME)
             ),
         }
     )
     scheduler = MonitoringScheduler(registry, notifier, clock=clock)
     first = scheduler.run_tick(session)
 
-    # When: price repeats, resets away from support, then returns near support.
+    # When: price repeats, leaves the condition, then returns.
     clock.set(BASE_TIME + timedelta(minutes=1))
     second = scheduler.run_tick(session)
     binance_adapter.result = price(
-        Provider.BINANCE, MarketType.USD_M_FUTURES, "BTCUSDT", "120", clock.current
+        Provider.BINANCE, MarketType.USD_M_FUTURES, "BTCUSDT", outside_price, clock.current
     )
     clock.set(BASE_TIME + timedelta(minutes=2))
     reset = scheduler.run_tick(session)
     binance_adapter.result = price(
-        Provider.BINANCE, MarketType.USD_M_FUTURES, "BTCUSDT", "100", clock.current
+        Provider.BINANCE, MarketType.USD_M_FUTURES, "BTCUSDT", active_price, clock.current
     )
     clock.set(BASE_TIME + timedelta(minutes=3))
     retrigger = scheduler.run_tick(session)
 
-    # Then: each source/rule tuple emits on the first tick and re-arms after a reset.
+    # Then: only the first event per source is persisted and sent to Telegram.
     alerts = session.exec(
         select(AlertEvent).order_by(AlertEvent.triggered_at, AlertEvent.source_mapping_id)
     ).all()
     assert first.alert_events_created == 3
     assert second.alert_events_created == 0
     assert reset.alert_events_created == 0
-    assert retrigger.alert_events_created == 1
-    assert len(alerts) == 4
+    assert retrigger.alert_events_created == 0
+    assert [alert.alert_kind for alert in alerts] == [kind, kind, kind]
     assert [delivery.status for delivery in session.exec(select(TelegramDelivery)).all()] == [
         DeliveryStatus.SENT,
         DeliveryStatus.SENT,
         DeliveryStatus.SENT,
-        DeliveryStatus.SENT,
     ]
-    assert len(notifier.messages) == 4
+    assert len(notifier.messages) == 3
 
 
 def test_poll_tick_records_one_source_error_and_continues_other_sources(session: Session):
