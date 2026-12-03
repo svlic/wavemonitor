@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from threading import Lock
 from time import monotonic
@@ -217,25 +217,17 @@ class SymbolCatalog:
         return tuple(symbols), complete
 
 
-def _hyperliquid_dex_assets(dex: dict[str, object]) -> list[str]:
-    assets: list[str] = []
+def _hyperliquid_dex_assets(dex: dict[str, object]) -> Iterator[str]:
     for key in ("assetToStreamingOiCap", "assetToFundingMultiplier", "assetToFundingInterestRate"):
         entries = dex.get(key)
         if not isinstance(entries, list):
             continue
-        assets.extend(_hyperliquid_asset_names(entries))
-    return assets
-
-
-def _hyperliquid_asset_names(entries: list[object]) -> list[str]:
-    names: list[str] = []
-    for entry in entries:
-        if not isinstance(entry, list) or not entry:
-            continue
-        asset = entry[0]
-        if isinstance(asset, str) and asset:
-            names.append(asset)
-    return names
+        for entry in entries:
+            if not isinstance(entry, list) or not entry:
+                continue
+            asset = entry[0]
+            if isinstance(asset, str) and asset:
+                yield asset
 
 
 def _default_yfinance_search(query: str, limit: int) -> list[SymbolOption]:

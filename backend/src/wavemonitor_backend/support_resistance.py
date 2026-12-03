@@ -41,9 +41,10 @@ def nearest_pair(
     price: Decimal,
 ) -> tuple[Decimal | None, Decimal | None]:
     """Pick the greatest support below price and the least resistance above it."""
-    below = tuple(level for level in supports if level < price)
-    above = tuple(level for level in resistances if level > price)
-    return (max(below) if below else None, min(above) if above else None)
+    return (
+        max((level for level in supports if level < price), default=None),
+        min((level for level in resistances if level > price), default=None),
+    )
 
 
 def unbreached_supports(

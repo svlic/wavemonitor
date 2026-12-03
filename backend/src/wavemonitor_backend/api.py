@@ -167,8 +167,8 @@ def list_recent_alerts(session: Session) -> list[AlertResponse]:
 def list_latest_prices(
     session: Session, price_store: LatestPriceStore
 ) -> list[LatestPriceResponse]:
-    breached_supports_by_source: dict[int, list[Decimal]] = {}
-    broken_resistances_by_source: dict[int, list[Decimal]] = {}
+    breached_supports_by_source: dict[int, set[Decimal]] = {}
+    broken_resistances_by_source: dict[int, set[Decimal]] = {}
     crossing_events = session.exec(
         select(AlertEvent.source_mapping_id, AlertEvent.alert_kind, AlertEvent.threshold)
         .join(Instrument, AlertEvent.instrument_id == Instrument.id)
@@ -182,9 +182,9 @@ def list_latest_prices(
     )
     for source_mapping_id, alert_kind, threshold in crossing_events:
         if alert_kind == AlertKind.SUPPORT_BREACH:
-            breached_supports_by_source.setdefault(source_mapping_id, []).append(threshold)
+            breached_supports_by_source.setdefault(source_mapping_id, set()).add(threshold)
         else:
-            broken_resistances_by_source.setdefault(source_mapping_id, []).append(threshold)
+            broken_resistances_by_source.setdefault(source_mapping_id, set()).add(threshold)
 
     prices: list[LatestPriceResponse] = []
     for instrument, source in enabled_sources(session):
@@ -193,8 +193,8 @@ def list_latest_prices(
         if status is None or status.latest_success is None:
             continue
         latest_success = status.latest_success
-        breached_supports = breached_supports_by_source.get(source_id, [])
-        broken_resistances = broken_resistances_by_source.get(source_id, [])
+        breached_supports = sorted(breached_supports_by_source.get(source_id, set()))
+        broken_resistances = sorted(broken_resistances_by_source.get(source_id, set()))
         eligible_supports = unbreached_supports(instrument.supports, breached_supports)
         effective_support, _ = nearest_pair(
             eligible_supports, instrument.resistances, latest_success.price
@@ -215,10 +215,8 @@ def list_latest_prices(
                 ),
                 support_breached=bool(breached_supports),
                 resistance_broken=bool(broken_resistances),
-                breached_supports=[format_price(level) for level in sorted(set(breached_supports))],
-                broken_resistances=[
-                    format_price(level) for level in sorted(set(broken_resistances))
-                ],
+                breached_supports=[format_price(level) for level in breached_supports],
+                broken_resistances=[format_price(level) for level in broken_resistances],
             )
         )
     return prices
@@ -292,14 +290,13 @@ def source_response(source: SourceMapping) -> SourceMappingResponse:
 def source_status(
     session: Session, source: SourceMapping, price_store: LatestPriceStore
 ) -> SourceStatusResponse:
-    price_status = price_store.get(require_id(source.id))
+    source_id = require_id(source.id)
+    price_status = price_store.get(source_id)
     latest_success = price_status.latest_success if price_status is not None else None
-    statement = select(LastRuleState).where(
-        LastRuleState.source_mapping_id == require_id(source.id)
-    )
+    statement = select(LastRuleState).where(LastRuleState.source_mapping_id == source_id)
     rule_state = session.exec(statement).first()
     return SourceStatusResponse(
-        id=require_id(source.id),
+        id=source_id,
         provider=source.provider,
         market_type=source.market_type,
         symbol=source.symbol,
@@ -389,7 +386,7 @@ def sync_source_mappings(
     }
     desired_keys = {mapping_identity_key(source) for source in payload.source_mappings}
     removed_source_ids: set[int] = set()
-    for key, row in list(existing.items()):
+    for key, row in existing.items():
         if key not in desired_keys:
             removed_source_ids.add(require_id(row.id))
             delete_source_mapping_cascade(session, row)
