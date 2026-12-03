@@ -1,20 +1,23 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from threading import Thread
 from typing import Final, Protocol, TypeAlias, assert_never
 
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from wavemonitor_backend.adapters import (
     AdapterError,
     AdapterErrorKind,
+    HyperliquidAdapter,
     PriceAdapterResult,
     PriceResult,
+    hyperliquid_dex,
 )
+from wavemonitor_backend.db import enabled_sources
 from wavemonitor_backend.latest_prices import LatestPriceStore
 from wavemonitor_backend.models import (
     Instrument,
@@ -91,62 +94,76 @@ class AdapterRegistry:
     ) -> None:
         self._adapters = dict(adapters)
         self._poll_timeout_seconds = poll_timeout_seconds
-        self._inflight: dict[Provider, Future[PriceAdapterResult]] = {}
+        self._inflight: dict[Provider, Future[dict[str, PriceAdapterResult]]] = {}
 
-    def poll(self, source: SourceMapping) -> PriceAdapterResult:
-        adapter = self._adapters.get((source.provider, source.market_type))
+    def poll_sources(self, sources: Iterable[SourceMapping]) -> Iterator[PriceAdapterResult]:
+        self._inflight = {
+            provider: future for provider, future in self._inflight.items() if not future.done()
+        }
+        keys: list[tuple[Provider, MarketType, str, str]] = []
+        groups: dict[tuple[Provider, MarketType, str], set[str]] = {}
+        for source in sources:
+            provider, market_type, symbol = source.provider, source.market_type, source.symbol
+            adapter = self._adapters.get((provider, market_type))
+            group = hyperliquid_dex(symbol) if isinstance(adapter, HyperliquidAdapter) else symbol
+            keys.append((provider, market_type, group, symbol))
+            groups.setdefault((provider, market_type, group), set()).add(symbol)
+
+        results: dict[tuple[Provider, MarketType, str], dict[str, PriceAdapterResult]] = {}
+        for provider, market_type, group, symbol in keys:
+            key = (provider, market_type, group)
+            if key not in results:
+                results[key] = self._poll_group(provider, market_type, group, tuple(groups[key]))
+            yield results[key][symbol]
+
+    def _poll_group(
+        self, provider: Provider, market_type: MarketType, group: str, symbols: tuple[str, ...]
+    ) -> dict[str, PriceAdapterResult]:
+        def errors(kind: AdapterErrorKind, message: str) -> dict[str, PriceAdapterResult]:
+            return {
+                symbol: AdapterError(provider, market_type, symbol, kind, message, {})
+                for symbol in symbols
+            }
+
+        adapter = self._adapters.get((provider, market_type))
         if adapter is None:
-            return AdapterError(
-                source=source.provider,
-                market_type=source.market_type,
-                symbol=source.symbol,
-                kind=AdapterErrorKind.PROVIDER_ERROR,
-                message="No price adapter is registered for source mapping",
-                raw_metadata={
-                    "provider": source.provider.value,
-                    "market_type": source.market_type.value,
-                },
+            return errors(
+                AdapterErrorKind.PROVIDER_ERROR, "No price adapter is registered for source mapping"
             )
         # The scheduler is the sole caller. Keep at most one SDK call per provider,
         # including after a timeout: abandoning an unkillable thread must not leak
         # more threads every tick or concurrently reuse the provider's HTTP client.
-        previous = self._inflight.get(source.provider)
+        previous = self._inflight.get(provider)
         if previous is not None and not previous.done():
-            return AdapterError(
-                source=source.provider,
-                market_type=source.market_type,
-                symbol=source.symbol,
-                kind=AdapterErrorKind.TIMEOUT,
-                message="Previous provider request is still running; skipping until it finishes",
-                raw_metadata={},
+            return errors(
+                AdapterErrorKind.TIMEOUT,
+                "Previous provider request is still running; skipping until it finishes",
             )
-        future: Future[PriceAdapterResult] = Future()
-        self._inflight[source.provider] = future
-        # Copy scalars: no ORM objects or SQLite session cross this thread boundary.
-        symbol, market_type = source.symbol, source.market_type
+        future: Future[dict[str, PriceAdapterResult]] = Future()
+        self._inflight[provider] = future
 
         def fetch() -> None:
             try:
-                future.set_result(adapter.get_latest_price(symbol, market_type))
+                if isinstance(adapter, HyperliquidAdapter):
+                    future.set_result(adapter.get_latest_prices(group, symbols))
+                else:
+                    symbol = symbols[0]
+                    future.set_result({symbol: adapter.get_latest_price(symbol, market_type)})
             except Exception as exc:
                 future.set_exception(exc)
 
-        Thread(target=fetch, name=f"price-{source.provider.value}", daemon=True).start()
+        Thread(target=fetch, name=f"price-{provider.value}", daemon=True).start()
         try:
             return future.result(timeout=self._poll_timeout_seconds)
         except Exception as exc:
-            return AdapterError(
-                source=source.provider,
-                market_type=source.market_type,
-                symbol=source.symbol,
-                kind=(
-                    AdapterErrorKind.TIMEOUT
-                    if isinstance(exc, TimeoutError)
-                    else AdapterErrorKind.PROVIDER_ERROR
-                ),
-                message=str(exc) or f"Provider request exceeded {self._poll_timeout_seconds:g}s",
-                raw_metadata={"exception_type": type(exc).__name__},
+            return errors(
+                AdapterErrorKind.TIMEOUT if isinstance(exc, TimeoutError)
+                else AdapterErrorKind.PROVIDER_ERROR,
+                str(exc) or f"Provider request exceeded {self._poll_timeout_seconds:g}s",
             )
+        finally:
+            if future.done():
+                self._inflight.pop(provider)
 
 
 class MonitoringScheduler:
@@ -177,8 +194,9 @@ class MonitoringScheduler:
         started_at = self._clock()
         sources = enabled_sources(session)
         counts = TickCounts(enabled_sources=len(sources))
-        for instrument, source in sources:
-            counts = self._poll_source(session, instrument, source, counts)
+        results = self._poller.poll_sources(source for _, source in sources)
+        for (instrument, source), result in zip(sources, results, strict=True):
+            counts = self._handle_result(session, instrument, source, result, counts)
         finished_at = self._clock()
         metrics = RuntimeMetrics(
             scheduler_ready=True,
@@ -206,14 +224,14 @@ class MonitoringScheduler:
             )
         )
 
-    def _poll_source(
+    def _handle_result(
         self,
         session: Session,
         instrument: Instrument,
         source: SourceMapping,
+        result: PriceAdapterResult,
         counts: TickCounts,
     ) -> TickCounts:
-        result = self._poller.poll(source)
         match result:
             case PriceResult() as price_result:
                 return self._handle_price(session, instrument, source, price_result, counts)
@@ -315,19 +333,3 @@ class TickCounts:
             polled_sources=self.polled_sources + 1,
             source_errors=self.source_errors + 1,
         )
-
-
-def enabled_sources(session: Session) -> list[tuple[Instrument, SourceMapping]]:
-    instruments = session.exec(
-        select(Instrument).where(Instrument.enabled).order_by(Instrument.id)
-    ).all()
-    pairs: list[tuple[Instrument, SourceMapping]] = []
-    for instrument in instruments:
-        instrument_id = require_id(instrument.id)
-        sources = session.exec(
-            select(SourceMapping)
-            .where(SourceMapping.instrument_id == instrument_id, SourceMapping.enabled)
-            .order_by(SourceMapping.id)
-        ).all()
-        pairs.extend((instrument, source) for source in sources)
-    return pairs

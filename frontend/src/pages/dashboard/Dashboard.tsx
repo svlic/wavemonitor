@@ -4,6 +4,8 @@ import { useLoadData } from "../../hooks/useLoadData";
 import { formatDateTime } from "../../utils/format";
 import { PriceMonitorPanel } from "./PriceMonitorPanel";
 
+const POLL_INTERVAL_MS = 120_000;
+
 function loadDashboardData(signal?: AbortSignal) {
   return Promise.all([
     apiClient.getRuntime(signal),
@@ -14,6 +16,7 @@ function loadDashboardData(signal?: AbortSignal) {
 
 async function refreshDashboardData(signal?: AbortSignal) {
   await apiClient.refreshPrices(signal);
+  signal?.throwIfAborted();
   return loadDashboardData(signal);
 }
 
@@ -25,10 +28,28 @@ export function Dashboard() {
   const [runtime, prices, instruments] = data ?? [null, [], []];
 
   useEffect(() => {
-    if (refreshing) return;
-    const id = window.setInterval(reload, 120_000);
-    return () => window.clearInterval(id);
-  }, [reload, refreshing]);
+    if (state === "loading" || refreshing) return;
+
+    const reloadIfVisible = () => {
+      if (document.visibilityState === "visible") reload();
+    };
+    const startPolling = () => document.visibilityState === "visible"
+      ? window.setInterval(reloadIfVisible, POLL_INTERVAL_MS)
+      : undefined;
+
+    let intervalId = startPolling();
+    function handleVisibilityChange() {
+      window.clearInterval(intervalId);
+      intervalId = startPolling();
+      reloadIfVisible();
+    }
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [reload, refreshing, state]);
 
   if (state === "loading") {
     return (

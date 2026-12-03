@@ -5,7 +5,9 @@ from typing import Final
 
 from sqlalchemy import Engine
 from sqlalchemy.engine import Connection
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, select
+
+from wavemonitor_backend.models import Instrument, SourceMapping
 
 DATABASE_URL_ENV: Final[str] = "DATABASE_URL"
 LOCAL_SQLITE_DATABASE_URL: Final[str] = "sqlite:///./wavemonitor.sqlite3"
@@ -29,6 +31,17 @@ def database_url_from_env() -> str:
 def create_database_engine(database_url: str) -> Engine:
     connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
     return create_engine(database_url, connect_args=connect_args)
+
+
+def enabled_sources(session: Session) -> list[tuple[Instrument, SourceMapping]]:
+    return list(
+        session.exec(
+            select(Instrument, SourceMapping)
+            .join(SourceMapping, SourceMapping.instrument_id == Instrument.id)
+            .where(Instrument.enabled, SourceMapping.enabled)
+            .order_by(Instrument.id, SourceMapping.id)
+        )
+    )
 
 
 def create_schema(engine: Engine) -> None:
@@ -113,6 +126,13 @@ def migrate_sqlite_schema(connection: Connection) -> None:
         or "uq_alert_event_source_rule_cycle" in alert_event_sql
     ):
         _rebuild_sqlite_alert_event_table(connection)
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_alertevent_triggered_at ON alertevent (triggered_at)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_alertevent_source_cycle_kind_time "
+        "ON alertevent (source_mapping_id, rule_cycle_started_at, alert_kind, triggered_at)"
+    )
 
 
 def _sqlite_table_sql(connection: Connection, table_name: str) -> str | None:

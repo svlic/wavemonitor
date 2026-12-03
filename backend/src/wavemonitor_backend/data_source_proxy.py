@@ -1,25 +1,16 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from typing import Final, Protocol
+
+import requests
 
 DATA_SOURCE_SOCKS5_PROXY_ENV: Final[str] = "WAVEMONITOR_SOCKS5_PROXY"
 DATA_SOURCE_TIMEOUT_SECONDS: Final[float] = 5.0
 _SOCKS5_SCHEMES: Final[tuple[str, ...]] = ("socks5://", "socks5h://")
-
-
-class YFinanceNetworkConfig(Protocol):
-    proxy: str
-
-
-class YFinanceConfig(Protocol):
-    network: YFinanceNetworkConfig
-
-
-class YFinanceModule(Protocol):
-    config: YFinanceConfig
+_YAHOO_FINANCE_URL: Final[str] = "https://query2.finance.yahoo.com"
 
 
 class ProxySession(Protocol):
@@ -49,10 +40,18 @@ def proxy_mapping(proxy: str) -> dict[str, str]:
     return {"http": proxy, "https": proxy}
 
 
-def configure_yfinance_proxy(yfinance: YFinanceModule) -> None:
+def yahoo_finance_get(path: str, *, params: Mapping[str, str | int]) -> object:
     proxy = data_source_socks5_proxy()
-    if proxy is not None:
-        yfinance.config.network.proxy = proxy
+    response = requests.get(
+        f"{_YAHOO_FINANCE_URL}{path}",
+        params=params,
+        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+        proxies=proxy_mapping(proxy) if proxy is not None else None,
+        timeout=DATA_SOURCE_TIMEOUT_SECONDS,
+        allow_redirects=False,
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 @contextmanager

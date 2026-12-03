@@ -299,6 +299,37 @@ def test_no_alert_evaluation_updates_last_rule_state_timestamp(tmp_path: Path):
         assert stored_state.updated_at == tick_at.replace(tzinfo=None)
 
 
+def test_unchanged_rule_state_is_not_rewritten_but_new_cycle_is(tmp_path: Path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'unchanged-state.sqlite3'}")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        instrument, source = persisted_instrument_and_source(session)
+        first = OBSERVED_AT + timedelta(minutes=1)
+        for tick_at in (first, first + timedelta(minutes=1)):
+            assert not evaluate_and_persist_rules(
+                session=session,
+                instrument=instrument,
+                source_mapping=source,
+                price=Decimal("120"),
+                observed_at=tick_at,
+            ).alerts
+        assert session.exec(select(LastRuleState)).one().updated_at == first.replace(tzinfo=None)
+
+        new_cycle = first + timedelta(minutes=2)
+        instrument.rule_cycle_started_at = new_cycle
+        session.commit()
+        evaluate_and_persist_rules(
+            session=session,
+            instrument=instrument,
+            source_mapping=source,
+            price=Decimal("120"),
+            observed_at=new_cycle,
+        )
+        state = session.exec(select(LastRuleState)).one()
+        assert state.last_price == Decimal("120")
+        assert state.updated_at == new_cycle.replace(tzinfo=None)
+
+
 def test_evaluate_and_persist_uses_nearest_support_and_resistance_pair(tmp_path: Path):
     # Given: several supports below price and several resistances above it.
     engine = create_engine(

@@ -59,7 +59,7 @@ from wavemonitor_backend.schemas import (
     SourceErrorResponse,
 )
 from wavemonitor_backend.settings import Settings
-from wavemonitor_backend.symbol_catalog import SymbolCatalog, default_symbol_catalog
+from wavemonitor_backend.symbol_catalog import SymbolCatalog
 from wavemonitor_backend.telegram_delivery import record_telegram_delivery
 
 
@@ -200,12 +200,7 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
         base_runtime,
         monitoring_lifecycle=monitoring_lifecycle,
     )
-
-    def resolved_symbol_catalog() -> SymbolCatalog | None:
-        if app_runtime.symbol_catalog is not None:
-            return app_runtime.symbol_catalog
-        return default_symbol_catalog()
-
+    symbol_catalog = app_runtime.symbol_catalog or SymbolCatalog()
     runtime_settings = app_runtime.settings
     metrics_store = app_runtime.metrics_store
     telegram_notifier = TelegramNotifier(runtime_settings, app_runtime.telegram_transport)
@@ -304,8 +299,7 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="q must not be blank"
             )
-        catalog = resolved_symbol_catalog()
-        options = catalog.search(provider, market_type, query)
+        options = symbol_catalog.search(provider, market_type, query)
         return SymbolQueryResponse(
             options=tuple(
                 SymbolOptionResponse(

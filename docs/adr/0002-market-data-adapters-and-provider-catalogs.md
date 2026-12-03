@@ -1,6 +1,6 @@
 # ADR 0002：通过适配器和供应商目录统一行情源
 
-- **状态**：已接受
+- **状态**：已接受（Yahoo 接入和目录实现由 [ADR 0019](0019-lightweight-yahoo-finance-and-directory-cache.md) 更新）
 - **决策时间**：2026-06 至 2026-09
 
 ## 背景

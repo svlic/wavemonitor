@@ -243,6 +243,8 @@ def test_create_schema_migrates_alert_claims_to_instrument_rule_cycles(tmp_path:
         assert "rule_cycle_started_at" in table_sql
         assert "uq_alert_event_source_rule_cycle" not in table_sql
         assert foreign_keys == {"instrument_id", "source_mapping_id"}
+        index_names = {row[1] for row in connection.execute("PRAGMA index_list(alertevent)")}
+        assert {"ix_alertevent_triggered_at", "ix_alertevent_source_cycle_kind_time"} <= index_names
         connection.execute(
             """
             INSERT INTO alertevent (

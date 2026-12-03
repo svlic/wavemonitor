@@ -15,6 +15,7 @@ from sqlmodel import Session, select
 from wavemonitor_backend.adapters import (
     AdapterError,
     AdapterErrorKind,
+    HyperliquidAdapter,
     PriceAdapterResult,
     PriceResult,
 )
@@ -146,6 +147,88 @@ def price(
         timestamp=observed_at,
         raw_metadata={"path": "fake.price", "raw_price": value},
     )
+
+
+def test_tick_shares_quotes_by_dex_or_symbol_without_sharing_rule_state(session: Session):
+    btc = Instrument(name="BTC strategy A", resistances=["100"])
+    other = Instrument(name="BTC strategy B", resistances=["200"])
+    session.add_all([btc, other])
+    session.flush()
+    first_sources = [
+        SourceMapping(
+            instrument_id=instrument.id,
+            provider=Provider.HYPERLIQUID,
+            market_type=MarketType.PERPETUAL,
+            symbol=symbol,
+        )
+        for instrument, symbol in (
+            (btc, "BTC"), (btc, "ETH"), (btc, "MISSING"), (other, "BTC"), (other, "xyz:BTC")
+        )
+    ]
+    second_sources = [
+        SourceMapping(
+            instrument_id=instrument.id,
+            provider=Provider.BINANCE,
+            market_type=MarketType.USD_M_FUTURES,
+            symbol="BTCUSDT",
+        )
+        for instrument in (btc, other)
+    ]
+    session.add_all([*first_sources, *second_sources])
+    session.commit()
+
+    class Info:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def all_mids(self, dex: str = "") -> dict[str, str]:
+            self.calls.append(dex)
+            if dex:
+                return {"xyz:BTC": "30"}
+            return {"BTC": str(120 + len(self.calls)), "ETH": "50"}
+
+    class Binance:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get_latest_price(self, symbol: str, market_type: MarketType) -> PriceResult:
+            self.calls.append(symbol)
+            return price(Provider.BINANCE, market_type, symbol, "140", BASE_TIME)
+
+    info = Info()
+    binance = Binance()
+    notifier = FakeNotifier()
+    clock = FakeClock(BASE_TIME)
+    scheduler = MonitoringScheduler(
+        AdapterRegistry({
+            (Provider.HYPERLIQUID, MarketType.PERPETUAL): HyperliquidAdapter(
+                info_client=info, clock=clock
+            ),
+            (Provider.BINANCE, MarketType.USD_M_FUTURES): binance,
+        }),
+        notifier,
+        clock=clock,
+    )
+    for tick in range(2):
+        clock.set(BASE_TIME + timedelta(minutes=tick))
+        metrics = scheduler.run_tick(session)
+        assert metrics.polled_sources == 7
+        assert metrics.observations_written == 6
+        assert metrics.source_errors == 1
+        for source in (first_sources[0], first_sources[3]):
+            snapshot = scheduler.price_store.get(source.id).latest_success
+            assert snapshot.price == Decimal(121 + 2 * tick)
+            assert snapshot.observed_at == clock.current
+        missing = scheduler.price_store.get(first_sources[2].id)
+        assert missing.latest_success is None
+        assert missing.last_error.startswith("missing_symbol:")
+        assert scheduler.price_store.get(first_sources[4].id).latest_success.price == Decimal("30")
+    assert info.calls == ["", "xyz", "", "xyz"]
+    assert binance.calls == ["BTCUSDT", "BTCUSDT"]
+    assert {event.source_mapping_id for event in session.exec(select(AlertEvent))} == {
+        first_sources[0].id, second_sources[0].id
+    }
+    assert len(notifier.messages) == 2
 
 
 def test_blocked_provider_does_not_stop_other_prices_or_accumulate_requests(

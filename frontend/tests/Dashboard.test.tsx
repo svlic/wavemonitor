@@ -45,6 +45,7 @@ describe("Dashboard", () => {
   });
 
   it("waits for a new polling tick before reading refreshed data", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     vi.mocked(apiClient.getRuntime).mockResolvedValue(emptyRuntime);
     vi.mocked(apiClient.getLatestPrices).mockResolvedValue([]);
     vi.mocked(apiClient.getInstruments).mockResolvedValue([]);
@@ -55,10 +56,21 @@ describe("Dashboard", () => {
     render(<Dashboard />);
     fireEvent.click(await screen.findByRole("button", { name: "刷新数据" }));
     expect(screen.getByRole("button", { name: "刷新中..." })).toBeDisabled();
+
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    fireEvent(document, new Event("visibilitychange"));
+    visibility.mockReturnValue("visible");
+    fireEvent(document, new Event("visibilitychange"));
+    await act(async () => vi.advanceTimersByTime(120_000));
+    expect(apiClient.getRuntime).toHaveBeenCalledTimes(1);
     expect(apiClient.getLatestPrices).toHaveBeenCalledTimes(1);
+    expect(apiClient.getInstruments).toHaveBeenCalledTimes(1);
+
     vi.mocked(apiClient.getRuntime).mockResolvedValue({ ...emptyRuntime, enabled_sources: 7 });
     await act(async () => finish());
     expect(await screen.findByText("7")).toBeInTheDocument();
+    expect(apiClient.getLatestPrices).toHaveBeenCalledTimes(2);
+    expect(apiClient.getInstruments).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("button", { name: "刷新数据" })).toBeEnabled();
   });
 
@@ -271,31 +283,31 @@ describe("Dashboard", () => {
     expect(screen.queryByText("95000.50")).not.toBeInTheDocument();
   });
 
-  it("hides paused instruments from price monitor", async () => {
+  it("picks up an instrument paused elsewhere on the next interval", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     vi.mocked(apiClient.getRuntime).mockResolvedValue(emptyRuntime);
-    vi.mocked(apiClient.getInstruments).mockResolvedValue([
-      {
-        id: 1,
-        name: "Bitcoin",
-        enabled: false,
-        alert_mode: "static",
-        supports: ["90000"],
-        resistances: ["100000"],
-        high_water: null,
-        fixed_drawdown: null,
-        near_support_threshold: "0.01",
-        risk_reward_threshold: "2.0",
-        source_mappings: [
-          {
-            id: 1,
-            provider: "binance",
-            market_type: "usd_m_futures",
-            symbol: "BTCUSDT",
-            enabled: true,
-          },
-        ],
-      },
-    ] satisfies readonly InstrumentWithMappings[]);
+    const bitcoin = {
+      id: 1,
+      name: "Bitcoin",
+      enabled: true,
+      alert_mode: "static",
+      supports: ["90000"],
+      resistances: ["100000"],
+      high_water: null,
+      fixed_drawdown: null,
+      near_support_threshold: "0.01",
+      risk_reward_threshold: "2.0",
+      source_mappings: [
+        {
+          id: 1,
+          provider: "binance",
+          market_type: "usd_m_futures",
+          symbol: "BTCUSDT",
+          enabled: true,
+        },
+      ],
+    } satisfies InstrumentWithMappings;
+    vi.mocked(apiClient.getInstruments).mockResolvedValue([bitcoin]);
     vi.mocked(apiClient.getLatestPrices).mockResolvedValue([
       {
         instrument_id: 1,
@@ -316,34 +328,43 @@ describe("Dashboard", () => {
     ]);
 
     render(<Dashboard />);
+    expect(await screen.findByText("95000.50")).toBeInTheDocument();
+    vi.mocked(apiClient.getInstruments).mockResolvedValue([{ ...bitcoin, enabled: false }]);
 
-    await waitFor(() => {
-      expect(screen.getByText("价格每 2 分钟自动刷新")).toBeInTheDocument();
-      expect(screen.getByText("暂无价格数据。")).toBeInTheDocument();
-    });
+    await act(async () => vi.advanceTimersByTime(120_000));
+    expect(apiClient.getInstruments).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("暂无价格数据。")).toBeInTheDocument();
     expect(screen.queryByText("95000.50")).not.toBeInTheDocument();
     expect(screen.queryByText("Binance · USD-M 合约 · BTCUSDT")).not.toBeInTheDocument();
   });
 
-  it("refetches dashboard data on the two-minute interval", async () => {
+  it("skips hidden polls and resumes reads immediately on visibility", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     vi.mocked(apiClient.getRuntime).mockResolvedValue(emptyRuntime);
     vi.mocked(apiClient.getInstruments).mockResolvedValue([]);
     vi.mocked(apiClient.getLatestPrices).mockResolvedValue([]);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
 
     render(<Dashboard />);
+    await screen.findByRole("button", { name: "刷新数据" });
 
-    await waitFor(() => {
-      expect(apiClient.getInstruments).toHaveBeenCalledTimes(1);
-    });
+    visibility.mockReturnValue("hidden");
+    fireEvent(document, new Event("visibilitychange"));
+    await act(async () => vi.advanceTimersByTime(240_000));
+    expect(apiClient.getRuntime).toHaveBeenCalledTimes(1);
+    expect(apiClient.getLatestPrices).toHaveBeenCalledTimes(1);
+    expect(apiClient.getInstruments).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      vi.advanceTimersByTime(120_000);
-    });
+    visibility.mockReturnValue("visible");
+    await act(async () => fireEvent(document, new Event("visibilitychange")));
+    expect(apiClient.getRuntime).toHaveBeenCalledTimes(2);
+    expect(apiClient.getLatestPrices).toHaveBeenCalledTimes(2);
+    expect(apiClient.getInstruments).toHaveBeenCalledTimes(2);
 
-    await waitFor(() => {
-      expect(apiClient.getInstruments).toHaveBeenCalledTimes(2);
-      expect(apiClient.getLatestPrices).toHaveBeenCalledTimes(2);
-    });
+    await act(async () => vi.advanceTimersByTime(120_000));
+    expect(apiClient.getRuntime).toHaveBeenCalledTimes(3);
+    expect(apiClient.getLatestPrices).toHaveBeenCalledTimes(3);
+    expect(apiClient.getInstruments).toHaveBeenCalledTimes(3);
+    expect(apiClient.refreshPrices).not.toHaveBeenCalled();
   });
 });

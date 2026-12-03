@@ -4,12 +4,14 @@ import os
 from types import SimpleNamespace
 
 import pytest
+from requests import Response
 
+from wavemonitor_backend import data_source_proxy
 from wavemonitor_backend.data_source_proxy import (
     DATA_SOURCE_SOCKS5_PROXY_ENV,
-    configure_yfinance_proxy,
     data_source_socks5_proxy,
     default_hyperliquid_info_client,
+    yahoo_finance_get,
 )
 
 
@@ -20,13 +22,30 @@ def test_proxy_rejects_non_socks5_url(monkeypatch: pytest.MonkeyPatch) -> None:
         data_source_socks5_proxy()
 
 
-def test_yfinance_uses_configured_socks5_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(DATA_SOURCE_SOCKS5_PROXY_ENV, " socks5h://proxy.internal:1080 ")
-    yfinance = SimpleNamespace(config=SimpleNamespace(network=SimpleNamespace(proxy=None)))
+@pytest.mark.parametrize("proxy", [None, "socks5://proxy:1080", "socks5h://proxy:1080"])
+def test_yahoo_finance_uses_bounded_request_and_optional_socks5_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    proxy: str | None,
+) -> None:
+    if proxy is None:
+        monkeypatch.delenv(DATA_SOURCE_SOCKS5_PROXY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(DATA_SOURCE_SOCKS5_PROXY_ENV, f" {proxy} ")
+    params = {"q": "AAPL", "quotesCount": 25}
 
-    configure_yfinance_proxy(yfinance)
+    def get(url: str, **kwargs: object) -> Response:
+        assert url == "https://query2.finance.yahoo.com/v1/finance/search"
+        assert kwargs["params"] == params
+        assert kwargs["timeout"] == 5.0
+        assert kwargs["proxies"] == ({"http": proxy, "https": proxy} if proxy else None)
+        assert kwargs["allow_redirects"] is False
+        response = Response()
+        response.status_code = 200
+        response._content = b'{"quotes": []}'
+        return response
 
-    assert yfinance.config.network.proxy == "socks5h://proxy.internal:1080"
+    monkeypatch.setattr(data_source_proxy.requests, "get", get)
+    assert yahoo_finance_get("/v1/finance/search", params=params) == {"quotes": []}
 
 
 def test_hyperliquid_uses_proxy_during_construction_and_for_rest_session(

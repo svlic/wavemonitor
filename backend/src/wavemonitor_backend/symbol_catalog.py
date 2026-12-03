@@ -2,19 +2,25 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from threading import Lock
+from time import monotonic
 from typing import Final, Protocol
 
 from wavemonitor_backend.adapters import BinanceFuturesClient, HyperliquidInfoClient
 from wavemonitor_backend.data_source_proxy import (
-    configure_yfinance_proxy,
     data_source_socks5_proxy,
     default_hyperliquid_info_client,
     proxy_mapping,
+    yahoo_finance_get,
 )
 from wavemonitor_backend.models import MarketType, Provider
 
 SYMBOL_QUERY_MAX_RESULTS: Final[int] = 25
 BINANCE_TIMEOUT_SECONDS: Final[int] = 5
+DIRECTORY_TTL_SECONDS: Final[float] = 300.0
+DIRECTORY_RETRY_SECONDS: Final[float] = 15.0
+
+DirectorySnapshot = tuple[tuple[str, ...] | None, bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +36,23 @@ class BinanceExchangeListing(BinanceFuturesClient, Protocol):
 
 
 YFinanceSearchFactory = Callable[[str, int], list[SymbolOption]]
+
+
+class _MarketDirectory:
+    def __init__(self, load: Callable[[], DirectorySnapshot]) -> None:
+        self._load = load
+        self._lock = Lock()
+        self._expires_at = float("-inf")
+        self._symbols: tuple[str, ...] | None = None
+
+    def symbols(self) -> tuple[str, ...] | None:
+        # One in-flight refresh per market, even when the provider is unavailable.
+        with self._lock:
+            if monotonic() >= self._expires_at:
+                self._symbols, complete = self._load()
+                ttl = DIRECTORY_TTL_SECONDS if complete else DIRECTORY_RETRY_SECONDS
+                self._expires_at = monotonic() + ttl
+            return self._symbols
 
 
 def _rank_key(symbol: str, query: str) -> tuple[int, str]:
@@ -57,10 +80,10 @@ def _filter_symbols(
     ]
 
 
-def _binance_trading_symbols(payload: dict[str, object]) -> list[str]:
-    raw_symbols = payload.get("symbols")
+def _binance_trading_symbols(payload: object) -> tuple[str, ...] | None:
+    raw_symbols = payload.get("symbols") if isinstance(payload, dict) else None
     if not isinstance(raw_symbols, list):
-        return []
+        return None
     symbols: list[str] = []
     for entry in raw_symbols:
         if not isinstance(entry, dict):
@@ -70,7 +93,7 @@ def _binance_trading_symbols(payload: dict[str, object]) -> list[str]:
         symbol = entry.get("symbol")
         if isinstance(symbol, str) and symbol:
             symbols.append(symbol)
-    return symbols
+    return tuple(symbols)
 
 
 def _binance_fallback_option(
@@ -101,110 +124,97 @@ class SymbolCatalog:
         hyperliquid_client: HyperliquidInfoClient | None = None,
         yfinance_search: YFinanceSearchFactory | None = None,
     ) -> None:
-        self._usd_m_client = usd_m_client
-        self._coin_m_client = coin_m_client
+        self._binance_clients = {
+            MarketType.USD_M_FUTURES: usd_m_client,
+            MarketType.COIN_M_FUTURES: coin_m_client,
+        }
         self._hyperliquid_client = hyperliquid_client
         self._yfinance_search = yfinance_search or _default_yfinance_search
+        self._directories = {
+            (Provider.BINANCE, MarketType.USD_M_FUTURES): _MarketDirectory(
+                lambda: self._load_binance_symbols(MarketType.USD_M_FUTURES)
+            ),
+            (Provider.BINANCE, MarketType.COIN_M_FUTURES): _MarketDirectory(
+                lambda: self._load_binance_symbols(MarketType.COIN_M_FUTURES)
+            ),
+            (Provider.HYPERLIQUID, MarketType.PERPETUAL): _MarketDirectory(
+                self._load_hyperliquid_symbols
+            ),
+        }
 
     def search(self, provider: Provider, market_type: MarketType, query: str) -> list[SymbolOption]:
         normalized = query.strip().upper()
         if not normalized:
             return []
-        match (provider, market_type):
-            case (Provider.BINANCE, MarketType.USD_M_FUTURES):
-                return self._search_binance(
-                    self._usd_m_client,
-                    query=normalized,
-                    provider=provider,
-                    market_type=market_type,
-                )
-            case (Provider.BINANCE, MarketType.COIN_M_FUTURES):
-                return self._search_binance(
-                    self._coin_m_client,
-                    query=normalized,
-                    provider=provider,
-                    market_type=market_type,
-                )
-            case (Provider.HYPERLIQUID, MarketType.PERPETUAL):
-                return self._search_hyperliquid(normalized, provider, market_type)
-            case (Provider.YFINANCE, MarketType.EQUITY):
-                return self._yfinance_search(normalized, SYMBOL_QUERY_MAX_RESULTS)
-            case _:
-                return []
-
-    def _search_binance(
-        self,
-        client: BinanceExchangeListing | None,
-        *,
-        query: str,
-        provider: Provider,
-        market_type: MarketType,
-    ) -> list[SymbolOption]:
-        if client is None:
-            return _binance_fallback_option(query, provider=provider, market_type=market_type)
-        try:
-            payload = client.exchange_info()
-        except Exception:
-            return _binance_fallback_option(query, provider=provider, market_type=market_type)
-        if not isinstance(payload, dict):
-            return _binance_fallback_option(query, provider=provider, market_type=market_type)
-        return _filter_symbols(
-            _binance_trading_symbols(payload),
-            query=query,
-            provider=provider,
-            market_type=market_type,
-            limit=SYMBOL_QUERY_MAX_RESULTS,
-        )
-
-    def _search_hyperliquid(
-        self,
-        query: str,
-        provider: Provider,
-        market_type: MarketType,
-    ) -> list[SymbolOption]:
-        if self._hyperliquid_client is None:
+        key = (provider, market_type)
+        if key == (Provider.YFINANCE, MarketType.EQUITY):
+            return self._yfinance_search(normalized, SYMBOL_QUERY_MAX_RESULTS)
+        directory = self._directories.get(key)
+        if directory is None:
             return []
-        symbols = self._hyperliquid_symbols()
+        symbols = directory.symbols()
+        if symbols is None:
+            if provider is Provider.BINANCE:
+                return _binance_fallback_option(
+                    normalized, provider=provider, market_type=market_type
+                )
+            return []
         return _filter_symbols(
             symbols,
-            query=query,
+            query=normalized,
             provider=provider,
             market_type=market_type,
             limit=SYMBOL_QUERY_MAX_RESULTS,
         )
 
-    def _hyperliquid_symbols(self) -> list[str]:
-        if self._hyperliquid_client is None:
-            return []
-        symbols = list(self._hyperliquid_mids_for_dex("").keys())
-        for dex in self._hyperliquid_dexs():
-            name = _hyperliquid_dex_name(dex)
-            if name is not None:
-                symbols.extend(self._hyperliquid_mids_for_dex(name).keys())
+    def _load_binance_symbols(self, market_type: MarketType) -> DirectorySnapshot:
+        try:
+            client = self._binance_clients[market_type]
+            if client is None:
+                client = _default_binance_futures_client(market_type)
+                self._binance_clients[market_type] = client
+            symbols = _binance_trading_symbols(client.exchange_info())
+        except Exception:
+            return None, False
+        return symbols, symbols is not None
+
+    def _load_hyperliquid_symbols(self) -> DirectorySnapshot:
+        try:
+            if self._hyperliquid_client is None:
+                self._hyperliquid_client = default_hyperliquid_info_client()
+            client = self._hyperliquid_client
+        except Exception:
+            return None, False
+
+        complete = True
+        try:
+            dexs = client.perp_dexs()
+        except Exception:
+            dexs = None
+        if not isinstance(dexs, list):
+            complete = False
+            dexs = []
+
+        symbols: list[str] = []
+        names = {""}
+        for dex in dexs:
+            if not isinstance(dex, dict):
+                continue
+            name = dex.get("name")
+            if isinstance(name, str) and name:
+                names.add(name)
             symbols.extend(_hyperliquid_dex_assets(dex))
-        return symbols
-
-    def _hyperliquid_dexs(self) -> list[dict[str, object]]:
-        if self._hyperliquid_client is None:
-            return []
-        try:
-            dexs = self._hyperliquid_client.perp_dexs()
-        except Exception:
-            return []
-        return [dex for dex in dexs if isinstance(dex, dict)]
-
-    def _hyperliquid_mids_for_dex(self, dex: str) -> dict[str, str]:
-        if self._hyperliquid_client is None:
-            return {}
-        try:
-            return self._hyperliquid_client.all_mids(dex)
-        except Exception:
-            return {}
-
-
-def _hyperliquid_dex_name(dex: dict[str, object]) -> str | None:
-    name = dex.get("name")
-    return name if isinstance(name, str) and name else None
+        for name in sorted(names):
+            try:
+                mids = client.all_mids(name)
+            except Exception:
+                complete = False
+                continue
+            if not isinstance(mids, dict) or "error" in mids:
+                complete = False
+                continue
+            symbols.extend(symbol for symbol in mids if isinstance(symbol, str) and symbol)
+        return tuple(symbols), complete
 
 
 def _hyperliquid_dex_assets(dex: dict[str, object]) -> list[str]:
@@ -229,13 +239,24 @@ def _hyperliquid_asset_names(entries: list[object]) -> list[str]:
 
 
 def _default_yfinance_search(query: str, limit: int) -> list[SymbolOption]:
-
-    import yfinance as yf
-
-    configure_yfinance_proxy(yf)
     try:
-        quotes = yf.Search(query, max_results=limit).quotes
+        payload = yahoo_finance_get(
+            "/v1/finance/search",
+            params={
+                "q": query,
+                "quotesCount": limit,
+                "quotesQueryId": "tss_match_phrase_query",
+                "enableFuzzyQuery": "false",
+                "newsCount": 0,
+                "listsCount": 0,
+                "recommendedCount": 0,
+                "enableCb": "false",
+            },
+        )
     except Exception:
+        return []
+    quotes = payload.get("quotes") if isinstance(payload, dict) else None
+    if not isinstance(quotes, list):
         return []
     options: list[SymbolOption] = []
     for quote in quotes:
@@ -244,12 +265,13 @@ def _default_yfinance_search(query: str, limit: int) -> list[SymbolOption]:
         symbol = quote.get("symbol")
         if not isinstance(symbol, str) or not symbol.strip():
             continue
+        symbol = symbol.strip().upper()
         label = quote.get("shortname") or quote.get("longname") or symbol
         if not isinstance(label, str):
             label = symbol
         options.append(
             SymbolOption(
-                symbol=symbol.strip().upper(),
+                symbol=symbol,
                 label=f"{symbol} — {label}" if label != symbol else symbol,
                 provider=Provider.YFINANCE,
                 market_type=MarketType.EQUITY,
@@ -258,21 +280,22 @@ def _default_yfinance_search(query: str, limit: int) -> list[SymbolOption]:
     return options[:limit]
 
 
-def default_binance_futures_clients() -> tuple[BinanceExchangeListing, BinanceExchangeListing]:
-    from binance.cm_futures import CMFutures
-    from binance.um_futures import UMFutures
-
+def _default_binance_futures_client(market_type: MarketType) -> BinanceExchangeListing:
     kwargs: dict[str, object] = {"timeout": BINANCE_TIMEOUT_SECONDS}
     socks5_proxy = data_source_socks5_proxy()
     if socks5_proxy is not None:
         kwargs["proxies"] = proxy_mapping(socks5_proxy)
-    return UMFutures(**kwargs), CMFutures(**kwargs)
+    if market_type is MarketType.USD_M_FUTURES:
+        from binance.um_futures import UMFutures
+
+        return UMFutures(**kwargs)
+    from binance.cm_futures import CMFutures
+
+    return CMFutures(**kwargs)
 
 
-def default_symbol_catalog() -> SymbolCatalog:
-    usd_m, coin_m = default_binance_futures_clients()
-    return SymbolCatalog(
-        usd_m_client=usd_m,
-        coin_m_client=coin_m,
-        hyperliquid_client=default_hyperliquid_info_client(),
+def default_binance_futures_clients() -> tuple[BinanceExchangeListing, BinanceExchangeListing]:
+    return (
+        _default_binance_futures_client(MarketType.USD_M_FUTURES),
+        _default_binance_futures_client(MarketType.COIN_M_FUTURES),
     )

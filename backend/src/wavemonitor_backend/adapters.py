@@ -7,17 +7,21 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Protocol, TypeAlias
+from urllib.parse import quote
+
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import HTTPError, Timeout
+from urllib3.exceptions import ReadTimeoutError
 
 from wavemonitor_backend.data_source_proxy import (
-    configure_yfinance_proxy,
     default_hyperliquid_info_client,
+    yahoo_finance_get,
 )
 from wavemonitor_backend.models import MarketType, Provider
 
 RawMetadata: TypeAlias = dict[str, object]
 PriceAdapterResult: TypeAlias = "PriceResult | AdapterError"
 Clock: TypeAlias = Callable[[], datetime]
-TickerFactory: TypeAlias = Callable[[str], "YFinanceTicker"]
 
 
 class AdapterErrorKind(StrEnum):
@@ -62,12 +66,6 @@ class MalformedProviderPriceError(Exception):
 
     def __str__(self) -> str:
         return f"{self.path} was not a finite decimal string"
-
-
-class YFinanceTicker(Protocol):
-    fast_info: object
-
-    def history(self, *, period: str, interval: str) -> object: ...
 
 
 class BinanceFuturesClient(Protocol):
@@ -140,9 +138,15 @@ def _parse_price(raw_price: object, path: str) -> Decimal | None:
 
 
 def _error_kind_from_exception(exc: Exception) -> AdapterErrorKind:
-    if getattr(exc, "status_code", None) == 429:
+    status = getattr(exc, "status_code", None)
+    if isinstance(exc, HTTPError) and exc.response is not None:
+        status = exc.response.status_code
+    if status == 429:
         return AdapterErrorKind.RATE_LIMITED
-    if isinstance(exc, TimeoutError):
+    if isinstance(exc, (TimeoutError, Timeout)):
+        return AdapterErrorKind.TIMEOUT
+    # Requests wraps a timeout while consuming the response body as a connection error.
+    if isinstance(exc, RequestsConnectionError) and isinstance(exc.__context__, ReadTimeoutError):
         return AdapterErrorKind.TIMEOUT
     return AdapterErrorKind.PROVIDER_ERROR
 
@@ -187,70 +191,88 @@ def _price_result(
 
 
 class YFinanceAdapter:
-    def __init__(
-        self,
-        *,
-        ticker_factory: TickerFactory | None = None,
-        clock: Clock = _utc_now,
-    ) -> None:
-        self._ticker_factory = ticker_factory or self._default_ticker_factory
+    def __init__(self, *, clock: Clock = _utc_now) -> None:
         self._clock = clock
 
     def get_latest_price(self, symbol: str, market_type: MarketType) -> PriceAdapterResult:
         _ = market_type
         identity = PriceIdentity(Provider.YFINANCE, MarketType.EQUITY, _normalize_symbol(symbol))
+        chart_path = f"/v8/finance/chart/{quote(identity.symbol, safe='')}"
         try:
-            ticker = self._ticker_factory(identity.symbol)
-            fast_result = self._fast_info_result(identity, ticker.fast_info)
-            if fast_result is not None:
-                return fast_result
-            history_result = self._history_result(identity, ticker)
+            payload = yahoo_finance_get(
+                chart_path,
+                params={"range": "5d", "interval": "1d", "includePrePost": "false"},
+            )
+            chart_prices = _yahoo_chart_prices(payload)
+            if chart_prices is not None:
+                closes, regular_market_price = chart_prices
+                # An empty latest bar does not make an older close newer than the live quote.
+                if regular_market_price is not None and (not closes or closes[-1] is None):
+                    raw_price, path = regular_market_price, "chart.meta.regularMarketPrice"
+                else:
+                    raw_price = next((p for p in reversed(closes) if p is not None), None)
+                    path = "chart.indicators.quote.close"
+                if raw_price is None:
+                    intraday = _yahoo_chart_prices(
+                        yahoo_finance_get(
+                            chart_path,
+                            params={"range": "1d", "interval": "1m", "includePrePost": "false"},
+                        )
+                    )
+                    if intraday is not None:
+                        raw_price = next((p for p in reversed(intraday[0]) if p is not None), None)
+                        path = "chart.intraday.quote.close"
+                result = _price_result(identity, raw_price, path, self._clock)
+                if result is not None:
+                    return result
+        except HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 404:
+                return _adapter_error(identity, exc)
         except Exception as exc:
             return _adapter_error(identity, exc)
-        if history_result is not None:
-            return history_result
         return AdapterError(
             identity.source,
             identity.market_type,
             identity.symbol,
             AdapterErrorKind.MISSING_SYMBOL,
-            f"{identity.symbol} price was not present in yfinance fast_info or 1m history",
-            {"paths": ["fast_info.last_price", "history.close"]},
+            f"{identity.symbol} price was not present in the Yahoo Finance chart",
+            {
+                "paths": [
+                    "chart.indicators.quote.close",
+                    "chart.meta.regularMarketPrice",
+                    "chart.intraday.quote.close",
+                ],
+            },
         )
 
-    def _fast_info_result(self, identity: PriceIdentity, fast_info: object) -> PriceResult | None:
-        raw_price = (
-            fast_info.get("last_price")
-            if isinstance(fast_info, dict)
-            else getattr(fast_info, "last_price", None)
-        )
-        return _price_result(identity, raw_price, "fast_info.last_price", self._clock)
 
-    def _history_result(
-        self,
-        identity: PriceIdentity,
-        ticker: YFinanceTicker,
-    ) -> PriceResult | None:
-        history = ticker.history(period="1d", interval="1m")
-        if bool(getattr(history, "empty", True)):
+def _yahoo_chart_prices(payload: object) -> tuple[list[object], object] | None:
+    chart = payload.get("chart") if isinstance(payload, dict) else None
+    if not isinstance(chart, dict):
+        raise ValueError("Yahoo Finance response did not contain a chart")
+    error = chart.get("error")
+    if error is not None:
+        if isinstance(error, dict) and error.get("code") == "Not Found":
             return None
-        row = history.iloc[-1]
-        if isinstance(row, dict):
-            raw_price = row.get("Close")
-        else:
-            raw_price = getattr(row, "get", lambda _key, default=None: default)("Close")
-            if raw_price is None and hasattr(row, "__getitem__"):
-                try:
-                    raw_price = row["Close"]
-                except (KeyError, TypeError, IndexError):
-                    raw_price = None
-        return _price_result(identity, raw_price, "history.close", self._clock)
-
-    def _default_ticker_factory(self, symbol: str) -> YFinanceTicker:
-        import yfinance as yf
-
-        configure_yfinance_proxy(yf)
-        return yf.Ticker(symbol)
+        raise ValueError("Yahoo Finance returned a chart error")
+    results = chart.get("result")
+    if results is None or results == []:
+        return None
+    if not isinstance(results, list) or not isinstance(results[0], dict):
+        raise ValueError("Yahoo Finance chart result was malformed")
+    result = results[0]
+    meta = result.get("meta")
+    regular_market_price = meta.get("regularMarketPrice") if isinstance(meta, dict) else None
+    indicators = result.get("indicators")
+    quotes = indicators.get("quote") if isinstance(indicators, dict) else None
+    if not isinstance(quotes, list) or not quotes or not isinstance(quotes[0], dict):
+        return [], regular_market_price
+    closes = quotes[0].get("close")
+    if closes is None:
+        return [], regular_market_price
+    if not isinstance(closes, list):
+        raise MalformedProviderPriceError("chart.indicators.quote.close", closes)
+    return closes, regular_market_price
 
 
 class BinanceFuturesAdapter:
@@ -315,32 +337,40 @@ class HyperliquidAdapter:
         self._clock = clock
 
     def get_latest_price(self, symbol: str, market_type: MarketType) -> PriceAdapterResult:
-        _ = market_type
-        identity = PriceIdentity(
-            Provider.HYPERLIQUID,
-            MarketType.PERPETUAL,
-            _normalize_hyperliquid_symbol(symbol),
-        )
-        if ":" not in identity.symbol:
-            dex, path = "", f"all_mids.{identity.symbol}"
-        else:
-            dex = identity.symbol.split(":", maxsplit=1)[0]
-            path = f"all_mids.{dex}.{identity.symbol}"
+        return self.get_latest_prices(hyperliquid_dex(symbol), (symbol,))[symbol]
+
+    def get_latest_prices(
+        self, dex: str, symbols: tuple[str, ...]
+    ) -> dict[str, PriceAdapterResult]:
+        identities = {
+            symbol: PriceIdentity(
+                Provider.HYPERLIQUID, MarketType.PERPETUAL, _normalize_hyperliquid_symbol(symbol)
+            )
+            for symbol in symbols
+        }
         try:
             # Info construction fetches metadata. Do it inside the bounded polling
             # request so a provider outage cannot prevent application startup.
             if self._info_client is None:
                 self._info_client = default_hyperliquid_info_client()
-            result = _price_result(
-                identity,
-                self._info_client.all_mids(dex).get(identity.symbol),
-                path,
-                self._clock,
-            )
+            mids = self._info_client.all_mids(dex)
+            observed_at = self._clock()
         except Exception as exc:
-            return _adapter_error(identity, exc)
-        if result is None:
-            return AdapterError(
+            return {
+                symbol: _adapter_error(identity, exc) for symbol, identity in identities.items()
+            }
+
+        results: dict[str, PriceAdapterResult] = {}
+        for symbol, identity in identities.items():
+            path = f"all_mids.{dex}.{identity.symbol}" if dex else f"all_mids.{identity.symbol}"
+            try:
+                result = _price_result(
+                    identity, mids.get(identity.symbol), path, lambda: observed_at
+                )
+            except Exception as exc:
+                results[symbol] = _adapter_error(identity, exc)
+                continue
+            results[symbol] = result or AdapterError(
                 identity.source,
                 identity.market_type,
                 identity.symbol,
@@ -348,4 +378,9 @@ class HyperliquidAdapter:
                 f"{identity.symbol} price was not present in Hyperliquid all_mids",
                 {"path": path},
             )
-        return result
+        return results
+
+
+def hyperliquid_dex(symbol: str) -> str:
+    dex, separator, _ = symbol.strip().partition(":")
+    return dex.lower() if separator else ""

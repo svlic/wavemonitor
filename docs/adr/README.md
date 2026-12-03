@@ -15,7 +15,7 @@
 | ADR | 标题 | 状态 |
 | --- | --- | --- |
 | [0001](0001-single-instance-full-stack-and-polling.md) | 采用单实例全栈与轮询架构 | 已接受 |
-| [0002](0002-market-data-adapters-and-provider-catalogs.md) | 通过适配器和供应商目录统一行情源 | 已接受 |
+| [0002](0002-market-data-adapters-and-provider-catalogs.md) | 通过适配器和供应商目录统一行情源 | 已接受（Yahoo 接入和目录实现由 0019 更新） |
 | [0003](0003-instrument-owned-source-mappings.md) | 行情源映射归属于监控标的 | 已接受 |
 | [0004](0004-optional-shared-password-authentication.md) | 为公网部署提供可选共享密码认证 | 待复审 |
 | [0005](0005-application-managed-sqlite-migrations.md) | 由应用启动流程管理 SQLite 迁移 | 已接受 |
@@ -32,6 +32,8 @@
 | [0016](0016-container-build-cache.md) | 分离容器依赖层并复用构建缓存 | 已接受（部署端构建方式由 0017 取代，缓存策略保留） |
 | [0017](0017-ghcr-multiarch-images.md) | 通过 GitHub Actions 发布 GHCR 多架构镜像 | 已接受 |
 | [0018](0018-one-shot-alert-conditions.md) | 所有相同告警条件在规则周期内只触发一次 | 已接受 |
+| [0019](0019-lightweight-yahoo-finance-and-directory-cache.md) | 直接读取 Yahoo Finance 行情并缓存交易所目录 | 已接受 |
+| [0020](0020-reuse-quotes-and-rule-state-within-ticks.md) | 在同一轮内共享行情并减少重复规则写入 | 已接受 |
 
 ## 重建说明
 

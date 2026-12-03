@@ -47,13 +47,12 @@ def evaluate_and_persist_rules(
         source_mapping_id=source_mapping_id,
     )
     state_updated_at = utc_timestamp(persisted_state.updated_at)
-    previous_state = (
-        RuleState()
-        if cycle_started_at is not None
-        and state_updated_at is not None
-        and state_updated_at < cycle_started_at
-        else rule_state_from_persisted(persisted_state)
+    stored_state = rule_state_from_persisted(persisted_state)
+    state_is_current = (
+        cycle_started_at is None
+        or (state_updated_at is not None and state_updated_at >= cycle_started_at)
     )
+    previous_state = stored_state if state_is_current else RuleState()
     if previous_state.risk_reward_last_alert_at is None:
         prior_risk_reward_at = session.exec(
             select(AlertEvent.triggered_at)
@@ -64,6 +63,7 @@ def evaluate_and_persist_rules(
                 AlertEvent.rule_cycle_started_at == evaluation_cycle_started_at,
             )
             .order_by(AlertEvent.triggered_at)
+            .limit(1)
         ).first()
         if prior_risk_reward_at is not None:
             # Older versions cleared this stamp on exit; recover it from durable history.
@@ -111,7 +111,7 @@ def evaluate_and_persist_rules(
                 AlertEvent.source_mapping_id == source_mapping_id,
                 AlertEvent.alert_kind == AlertKind.RESISTANCE_BREAKOUT,
                 AlertEvent.rule_cycle_started_at == evaluation_cycle_started_at,
-            )
+            ).limit(1)
         ).first()
         if prior_breakout_id is None:
             crossed_resistances = tuple(level for level in instrument.resistances if price > level)
@@ -125,6 +125,17 @@ def evaluate_and_persist_rules(
         previous_state=previous_state,
         observed_at=observed_at,
     )
+    # The latest observation time belongs to LatestPriceStore, not the rule state.
+    # Do not skip initial state, legacy recovery, or the first write of a new cycle.
+    if (
+        not evaluation.alerts
+        and persisted_state.id is not None
+        and state_is_current
+        and evaluation.next_state == stored_state
+        and persisted_state.last_invalid_state
+        == (evaluation.invalid_state.value if evaluation.invalid_state is not None else None)
+    ):
+        return evaluation
     events = persist_rule_evaluation(
         session=session,
         instrument_id=instrument_id,
@@ -132,6 +143,7 @@ def evaluate_and_persist_rules(
         rule_cycle_started_at=evaluation_cycle_started_at,
         evaluation=evaluation,
         observed_at=observed_at,
+        state=persisted_state,
     )
     claimed_kinds = {event.alert_kind for event in events}
     return replace(
@@ -148,11 +160,14 @@ def persist_rule_evaluation(
     evaluation: RuleEvaluation,
     observed_at: datetime,
     rule_cycle_started_at: datetime | None = None,
+    state: LastRuleState | None = None,
 ) -> list[AlertEvent]:
-    instrument = session.get(Instrument, instrument_id)
-    if instrument is None:
-        raise MissingPersistedIdError
-    if rule_cycle_started_at is not None:
+    if rule_cycle_started_at is None:
+        instrument = session.get(Instrument, instrument_id)
+        if instrument is None:
+            raise MissingPersistedIdError
+        rule_cycle_started_at = instrument.rule_cycle_started_at
+    else:
         cycle_claim = session.execute(
             update(Instrument)
             .where(
@@ -160,39 +175,41 @@ def persist_rule_evaluation(
                 Instrument.rule_cycle_started_at == rule_cycle_started_at,
             )
             .values(rule_cycle_started_at=Instrument.rule_cycle_started_at)
+            .execution_options(synchronize_session=False)
         )
         if cycle_claim.rowcount != 1:
             session.rollback()
             return []
-        session.refresh(instrument)
     # Claim against durable history, not transient edge state, including pre-upgrade events.
-    prior_events = (
-        session.exec(
-            select(AlertEvent).where(
+    prior_events: dict[AlertKind, list[tuple[Decimal, Decimal, Decimal]]] = {}
+    if evaluation.alerts:
+        for kind, price, support, resistance in session.exec(
+            select(
+                AlertEvent.alert_kind, AlertEvent.price, AlertEvent.support, AlertEvent.resistance
+            ).where(
                 AlertEvent.instrument_id == instrument_id,
                 AlertEvent.source_mapping_id == source_mapping_id,
-                AlertEvent.rule_cycle_started_at == instrument.rule_cycle_started_at,
+                AlertEvent.rule_cycle_started_at == rule_cycle_started_at,
+                AlertEvent.alert_kind.in_({alert.kind for alert in evaluation.alerts}),
             )
-        ).all()
-        if evaluation.alerts
-        else []
-    )
+        ):
+            prior_events.setdefault(kind, []).append((price, support, resistance))
     events: list[AlertEvent] = []
     for alert in evaluation.alerts:
-        same_kind = [event for event in prior_events if event.alert_kind == alert.kind]
+        same_kind = prior_events.get(alert.kind, [])
         if alert.kind == AlertKind.NEAR_SUPPORT:
             # Compare at stored precision so price rounding cannot re-open the same band.
             stored_price = alert.price.quantize(Decimal(1).scaleb(-DECIMAL_PLACES))
             bucket = percentage_point_bucket((stored_price - alert.support) / stored_price)
             duplicate = any(
-                event.support == alert.support
-                and percentage_point_bucket((event.price - event.support) / event.price) == bucket
-                for event in same_kind
+                support == alert.support
+                and percentage_point_bucket((price - support) / price) == bucket
+                for price, support, _ in same_kind
             )
         elif alert.kind == AlertKind.RESISTANCE_BREAKOUT:
-            duplicate = any(event.resistance == alert.resistance for event in same_kind)
+            duplicate = any(resistance == alert.resistance for _, _, resistance in same_kind)
         elif alert.kind == AlertKind.SUPPORT_BREACH:
-            duplicate = any(event.support == alert.support for event in same_kind)
+            duplicate = any(support == alert.support for _, support, _ in same_kind)
         else:
             # Risk/reward remains one-shot across all level pairs in the cycle.
             duplicate = bool(same_kind)
@@ -208,14 +225,15 @@ def persist_rule_evaluation(
             threshold=alert.threshold,
             message=alert.message,
             triggered_at=alert.triggered_at,
-            rule_cycle_started_at=instrument.rule_cycle_started_at,
+            rule_cycle_started_at=rule_cycle_started_at,
         )
         session.add(event)
         session.flush()
         events.append(event)
-    state = load_or_create_state(
-        session=session, instrument_id=instrument_id, source_mapping_id=source_mapping_id
-    )
+    if state is None:
+        state = load_or_create_state(
+            session=session, instrument_id=instrument_id, source_mapping_id=source_mapping_id
+        )
     state.last_price = evaluation.next_state.last_price
     state.near_support_active = evaluation.next_state.near_support_active
     state.near_support_alert_bucket = evaluation.next_state.near_support_alert_bucket

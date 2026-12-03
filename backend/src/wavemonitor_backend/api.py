@@ -9,6 +9,7 @@ from sqlalchemy import desc
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
+from wavemonitor_backend.db import enabled_sources
 from wavemonitor_backend.latest_prices import LatestPriceStore, SourcePriceStatus
 from wavemonitor_backend.models import (
     AlertEvent,
@@ -38,7 +39,13 @@ PRICE_QUANTUM: Final[Decimal] = Decimal("0.0000000001")
 
 def list_instruments(session: Session) -> list[InstrumentResponse]:
     instruments = session.exec(select(Instrument).order_by(Instrument.id)).all()
-    return [instrument_response(session, instrument) for instrument in instruments]
+    sources_by_instrument: dict[int, list[SourceMapping]] = {}
+    for source in session.exec(select(SourceMapping).order_by(SourceMapping.id)):
+        sources_by_instrument.setdefault(source.instrument_id, []).append(source)
+    return [
+        instrument_response(instrument, sources_by_instrument.get(require_id(instrument.id), []))
+        for instrument in instruments
+    ]
 
 
 def create_instrument(session: Session, payload: InstrumentRequest) -> InstrumentResponse:
@@ -71,7 +78,7 @@ def create_instrument(session: Session, payload: InstrumentRequest) -> Instrumen
             detail="Source mapping already exists",
         ) from exc
     session.refresh(instrument)
-    return instrument_response(session, instrument)
+    return instrument_response(instrument, source_mappings_for(session, instrument_id))
 
 
 def update_instrument(
@@ -110,7 +117,7 @@ def update_instrument(
         ) from exc
     price_store.remove(removed_source_ids)
     session.refresh(instrument)
-    return instrument_response(session, instrument)
+    return instrument_response(instrument, source_mappings_for(session, instrument_id))
 
 
 def patch_instrument_enabled(
@@ -122,7 +129,7 @@ def patch_instrument_enabled(
     session.add(instrument)
     session.commit()
     session.refresh(instrument)
-    return instrument_response(session, instrument)
+    return instrument_response(instrument, source_mappings_for(session, instrument_id))
 
 
 def delete_instrument(
@@ -165,11 +172,14 @@ def list_latest_prices(
     crossing_events = session.exec(
         select(AlertEvent.source_mapping_id, AlertEvent.alert_kind, AlertEvent.threshold)
         .join(Instrument, AlertEvent.instrument_id == Instrument.id)
+        .join(SourceMapping, AlertEvent.source_mapping_id == SourceMapping.id)
         .where(
+            Instrument.enabled,
+            SourceMapping.enabled,
             AlertEvent.alert_kind.in_((AlertKind.SUPPORT_BREACH, AlertKind.RESISTANCE_BREAKOUT)),
             AlertEvent.rule_cycle_started_at == Instrument.rule_cycle_started_at,
         )
-    ).all()
+    )
     for source_mapping_id, alert_kind, threshold in crossing_events:
         if alert_kind == AlertKind.SUPPORT_BREACH:
             breached_supports_by_source.setdefault(source_mapping_id, []).append(threshold)
@@ -177,47 +187,40 @@ def list_latest_prices(
             broken_resistances_by_source.setdefault(source_mapping_id, []).append(threshold)
 
     prices: list[LatestPriceResponse] = []
-    for instrument in session.exec(select(Instrument).order_by(Instrument.id)).all():
-        if not instrument.enabled:
+    for instrument, source in enabled_sources(session):
+        source_id = require_id(source.id)
+        status = price_store.get(source_id)
+        if status is None or status.latest_success is None:
             continue
-        for source in source_mappings_for(session, require_id(instrument.id)):
-            if not source.enabled:
-                continue
-            source_id = require_id(source.id)
-            status = price_store.get(source_id)
-            if status is None or status.latest_success is None:
-                continue
-            latest_success = status.latest_success
-            breached_supports = breached_supports_by_source.get(source_id, [])
-            broken_resistances = broken_resistances_by_source.get(source_id, [])
-            eligible_supports = unbreached_supports(instrument.supports, breached_supports)
-            effective_support, _ = nearest_pair(
-                eligible_supports, instrument.resistances, latest_success.price
+        latest_success = status.latest_success
+        breached_supports = breached_supports_by_source.get(source_id, [])
+        broken_resistances = broken_resistances_by_source.get(source_id, [])
+        eligible_supports = unbreached_supports(instrument.supports, breached_supports)
+        effective_support, _ = nearest_pair(
+            eligible_supports, instrument.resistances, latest_success.price
+        )
+        prices.append(
+            LatestPriceResponse(
+                instrument_id=require_id(instrument.id),
+                instrument_name=instrument.name,
+                source_mapping_id=source_id,
+                provider=source.provider,
+                market_type=source.market_type,
+                symbol=source.symbol,
+                last_price=format_price(latest_success.price),
+                last_observed_at=response_timestamp(latest_success.observed_at),
+                last_error=None,
+                effective_support=(
+                    format_price(effective_support) if effective_support is not None else None
+                ),
+                support_breached=bool(breached_supports),
+                resistance_broken=bool(broken_resistances),
+                breached_supports=[format_price(level) for level in sorted(set(breached_supports))],
+                broken_resistances=[
+                    format_price(level) for level in sorted(set(broken_resistances))
+                ],
             )
-            prices.append(
-                LatestPriceResponse(
-                    instrument_id=require_id(instrument.id),
-                    instrument_name=instrument.name,
-                    source_mapping_id=source_id,
-                    provider=source.provider,
-                    market_type=source.market_type,
-                    symbol=source.symbol,
-                    last_price=format_price(latest_success.price),
-                    last_observed_at=response_timestamp(latest_success.observed_at),
-                    last_error=None,
-                    effective_support=(
-                        format_price(effective_support) if effective_support is not None else None
-                    ),
-                    support_breached=bool(breached_supports),
-                    resistance_broken=bool(broken_resistances),
-                    breached_supports=[
-                        format_price(level) for level in sorted(set(breached_supports))
-                    ],
-                    broken_resistances=[
-                        format_price(level) for level in sorted(set(broken_resistances))
-                    ],
-                )
-            )
+        )
     return prices
 
 
@@ -225,20 +228,14 @@ def list_source_errors(
     session: Session, price_store: LatestPriceStore
 ) -> list[SourceErrorResponse]:
     errors: list[SourceErrorResponse] = []
-    for instrument in session.exec(select(Instrument).order_by(Instrument.id)).all():
-        if not instrument.enabled:
-            continue
-        for source in source_mappings_for(session, require_id(instrument.id)):
-            if not source.enabled:
-                continue
-            source_id = require_id(source.id)
-            source_price_status = price_store.get(source_id)
-            if (
-                source_price_status is not None
-                and source_price_status.last_error is not None
-                and source_price_status.last_attempt_at is not None
-            ):
-                errors.append(source_error_response(instrument, source, source_price_status))
+    for instrument, source in enabled_sources(session):
+        source_price_status = price_store.get(require_id(source.id))
+        if (
+            source_price_status is not None
+            and source_price_status.last_error is not None
+            and source_price_status.last_attempt_at is not None
+        ):
+            errors.append(source_error_response(instrument, source, source_price_status))
     return errors
 
 
@@ -266,7 +263,7 @@ def source_error_response(
     )
 
 
-def instrument_response(session: Session, instrument: Instrument) -> InstrumentResponse:
+def instrument_response(instrument: Instrument, sources: list[SourceMapping]) -> InstrumentResponse:
     return InstrumentResponse(
         id=require_id(instrument.id),
         name=instrument.name,
@@ -278,10 +275,7 @@ def instrument_response(session: Session, instrument: Instrument) -> InstrumentR
         fixed_drawdown=instrument.fixed_drawdown,
         near_support_threshold=instrument.near_support_threshold,
         risk_reward_threshold=instrument.risk_reward_threshold,
-        source_mappings=tuple(
-            source_response(source)
-            for source in source_mappings_for(session, require_id(instrument.id))
-        ),
+        source_mappings=tuple(source_response(source) for source in sources),
     )
 
 

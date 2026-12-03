@@ -1,7 +1,9 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { FocusEvent } from "react";
 import { apiClient, ApiError } from "../../api/client";
 import type { SymbolOption } from "../../api/client";
+
+const QUERY_DEBOUNCE_MS = 250;
 
 type Props = {
   id: string;
@@ -13,7 +15,6 @@ type Props = {
 
 export function SymbolInput({ id, provider, marketType, value, onChange }: Props) {
   const listboxId = useId();
-  const suppressListRef = useRef(false);
   const [options, setOptions] = useState<readonly SymbolOption[]>([]);
   const [state, setState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [message, setMessage] = useState<string | null>(null);
@@ -23,44 +24,40 @@ export function SymbolInput({ id, provider, marketType, value, onChange }: Props
   const listVisible = isActive && options.length > 0;
 
   useEffect(() => {
+    setOptions([]);
+    setMessage(null);
     if (!isActive || trimmedValue.length === 0 || trimmedValue === selectedSymbol) {
-      setOptions([]);
       setState("idle");
-      setMessage(null);
       return;
     }
 
     const controller = new AbortController();
     setState("loading");
-    setMessage(null);
 
     async function query() {
       try {
         const result = await apiClient.querySymbols(provider, marketType, trimmedValue, controller.signal);
-        if (suppressListRef.current) {
-          suppressListRef.current = false;
-          setOptions([]);
-        } else {
-          setOptions(result);
-        }
+        if (controller.signal.aborted) return;
+        setOptions(result);
         setState("ready");
         setMessage(result.length === 0 ? "没有匹配的 Symbol，可继续手动输入。" : null);
       } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") {
+        if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
           return;
         }
-        setOptions([]);
         setState("error");
         setMessage(error instanceof ApiError ? error.message : "Symbol 查询失败，可继续手动输入。");
       }
     }
 
-    query();
-    return () => controller.abort();
+    const timeoutId = window.setTimeout(query, QUERY_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
   }, [isActive, marketType, provider, selectedSymbol, trimmedValue]);
 
   function selectOption(symbol: string) {
-    suppressListRef.current = true;
     setSelectedSymbol(symbol.trim());
     onChange(symbol);
     setOptions([]);
@@ -84,7 +81,6 @@ export function SymbolInput({ id, provider, marketType, value, onChange }: Props
         value={value}
         onFocus={() => setIsActive(true)}
         onChange={(event) => {
-          suppressListRef.current = false;
           setSelectedSymbol(null);
           setIsActive(true);
           onChange(event.target.value);

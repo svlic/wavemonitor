@@ -10,7 +10,6 @@ dependencies = [
     "requests[socks]>=2.32.0",
     "sqlmodel>=0.0.22",
     "uvicorn[standard]>=0.30.0",
-    "yfinance>=0.2.40",
 ]
 
 [project.optional-dependencies]
